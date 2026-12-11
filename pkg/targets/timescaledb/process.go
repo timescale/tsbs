@@ -108,18 +108,70 @@ func (p *processor) sqlTagsToCacheLine(res *sql.Rows, err error, tagCols []strin
 			panic(err)
 		}
 
-		var key string
+		tagVals := make([]interface{}, len(tagCols))
 		if p.opts.UseJSON {
-			decodedTagset := map[string]string{}
-			json.Unmarshal(resVals[1].([]byte), &decodedTagset)
-			key = decodedTagset[tagCols[0]]
+			decodedTagset := map[string]interface{}{}
+			if err := json.Unmarshal(resVals[1].([]byte), &decodedTagset); err != nil {
+				panic(err)
+			}
+			for i, col := range tagCols {
+				tagVals[i] = decodedTagset[col]
+			}
 		} else {
-			key = fmt.Sprintf("%v", resVals[1])
+			copy(tagVals, resVals[1:])
 		}
-		ret[key] = resVals[0].(int64)
+		ret[tagKey(tagVals, p.opts.TagColumnTypes)] = resVals[0].(int64)
 	}
 	res.Close()
 	return ret
+}
+
+// tagKey identifies a row of the tags table by all of its tag values, written
+// the same way whether they come from the input file (strings) or back from
+// the database (typed). The first tag alone is not enough: the iot use case
+// leaves some tag values empty, including the name, so several distinct tag
+// sets share a name and several have none.
+func tagKey(vals []interface{}, types []string) string {
+	parts := make([]string, len(vals))
+	for i, v := range vals {
+		if b, ok := v.([]byte); ok {
+			v = string(b)
+		}
+		bits := 64
+		switch types[i] {
+		case "float32":
+			bits = 32
+			fallthrough
+		case "float64":
+			if s, ok := v.(string); ok && s != "" {
+				f, err := strconv.ParseFloat(s, bits)
+				if err != nil {
+					panic(err)
+				}
+				v = f
+			}
+			if f, ok := v.(float64); ok {
+				v = strconv.FormatFloat(f, 'g', -1, bits)
+			}
+		case "int32", "int64":
+			// JSON has no integers, so a tagset read back from JSONB holds floats
+			if f, ok := v.(float64); ok {
+				v = int64(f)
+			}
+		}
+		if v != nil {
+			parts[i] = fmt.Sprint(v)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func inputTagKey(row []string, types []string) string {
+	vals := make([]interface{}, len(row))
+	for i, v := range row {
+		vals[i] = v
+	}
+	return tagKey(vals, types)
 }
 
 // splitTagsAndMetrics takes an array of insertData (sharded by hypertable) and
@@ -191,27 +243,46 @@ func (p *processor) processCSI(hypertable string, rows []*insertData) uint64 {
 	tagRows, dataRows, numMetrics := p.splitTagsAndMetrics(rows, colLen)
 
 	// Check if any of these tags has yet to be inserted
-	newTags := make([][]string, 0, len(rows))
+	keys := make([]string, len(tagRows))
+	missing := false
 	p._csi.mutex.RLock()
-	for _, cols := range tagRows {
-		if _, ok := p._csi.m[cols[0]]; !ok {
-			newTags = append(newTags, cols)
+	for i, cols := range tagRows {
+		keys[i] = inputTagKey(cols, p.opts.TagColumnTypes)
+		if _, ok := p._csi.m[keys[i]]; !ok {
+			missing = true
 		}
 	}
 	p._csi.mutex.RUnlock()
-	if len(newTags) > 0 {
+	if missing {
+		// Look again under the write lock, since another worker may have
+		// inserted the same tags in the meantime, and insert each tag set once
+		// even if it is in this batch many times. The unique index on tags
+		// can't be relied on for either: it treats NULLs as distinct, so tag
+		// sets with an empty value never conflict.
 		p._csi.mutex.Lock()
-		res := p.insertTags(p._db, newTags)
-		for k, v := range res {
-			p._csi.m[k] = v
+		newTags := make([][]string, 0, len(rows))
+		seen := map[string]bool{}
+		for i, cols := range tagRows {
+			if _, ok := p._csi.m[keys[i]]; !ok && !seen[keys[i]] {
+				seen[keys[i]] = true
+				newTags = append(newTags, cols)
+			}
+		}
+		if len(newTags) > 0 {
+			for k, v := range p.insertTags(p._db, newTags) {
+				p._csi.m[k] = v
+			}
 		}
 		p._csi.mutex.Unlock()
 	}
 
 	p._csi.mutex.RLock()
 	for i := range dataRows {
-		tagKey := tagRows[i][0]
-		dataRows[i][1] = p._csi.m[tagKey]
+		id, ok := p._csi.m[keys[i]]
+		if !ok {
+			panic(fmt.Sprintf("no tags row for %q", keys[i]))
+		}
+		dataRows[i][1] = id
 	}
 	p._csi.mutex.RUnlock()
 
