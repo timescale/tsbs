@@ -111,7 +111,10 @@ func (p *processor) sqlTagsToCacheLine(res *sql.Rows, err error, tagCols []strin
 		tagVals := make([]interface{}, len(tagCols))
 		if p.opts.UseJSON {
 			decodedTagset := map[string]interface{}{}
-			if err := json.Unmarshal(resVals[1].([]byte), &decodedTagset); err != nil {
+			// UseNumber keeps int64 tags exact; a float64 would round them
+			dec := json.NewDecoder(bytes.NewReader(resVals[1].([]byte)))
+			dec.UseNumber()
+			if err := dec.Decode(&decodedTagset); err != nil {
 				panic(err)
 			}
 			for i, col := range tagCols {
@@ -134,8 +137,11 @@ func (p *processor) sqlTagsToCacheLine(res *sql.Rows, err error, tagCols []strin
 func tagKey(vals []interface{}, types []string) string {
 	parts := make([]string, len(vals))
 	for i, v := range vals {
-		if b, ok := v.([]byte); ok {
-			v = string(b)
+		switch t := v.(type) {
+		case []byte:
+			v = string(t)
+		case json.Number:
+			v = t.String()
 		}
 		bits := 64
 		switch types[i] {
@@ -154,9 +160,13 @@ func tagKey(vals []interface{}, types []string) string {
 				v = strconv.FormatFloat(f, 'g', -1, bits)
 			}
 		case "int32", "int64":
-			// JSON has no integers, so a tagset read back from JSONB holds floats
-			if f, ok := v.(float64); ok {
-				v = int64(f)
+			// parse so that "007" in the input matches the 7 the database returns
+			if s, ok := v.(string); ok && s != "" {
+				n, err := strconv.ParseInt(s, 10, 64)
+				if err != nil {
+					panic(err)
+				}
+				v = n
 			}
 		}
 		if v != nil {

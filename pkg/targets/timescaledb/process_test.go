@@ -1,6 +1,7 @@
 package timescaledb
 
 import (
+	"encoding/json"
 	"reflect"
 	"strconv"
 	"testing"
@@ -303,9 +304,10 @@ func TestConvertValsToSQLBasedOnType(t *testing.T) {
 func TestTagKeyMatchesAcrossInputAndDatabase(t *testing.T) {
 	types := []string{"string", "string", "float32", "float64", "int64"}
 	// the same tag set as the input file has it, and as the tags table returns it
-	input := []string{"", "East", "12.1", "150", "7"}
-	fromTable := []interface{}{nil, []byte("East"), float64(float32(12.1)), float64(150), int64(7)}
-	fromJSON := []interface{}{nil, "East", 12.1, float64(150), float64(7)}
+	// 9007199254740993 does not survive a round trip through float64
+	input := []string{"", "East", "12.1", "150", "009007199254740993"}
+	fromTable := []interface{}{nil, []byte("East"), float64(float32(12.1)), float64(150), int64(9007199254740993)}
+	fromJSON := []interface{}{nil, "East", json.Number("12.1"), json.Number("150"), json.Number("9007199254740993")}
 
 	want := inputTagKey(input, types)
 	if got := tagKey(fromTable, types); got != want {
@@ -316,7 +318,7 @@ func TestTagKeyMatchesAcrossInputAndDatabase(t *testing.T) {
 	}
 
 	// tag sets that differ only in which value is empty must not share a key
-	other := inputTagKey([]string{"East", "", "12.1", "150", "7"}, types)
+	other := inputTagKey([]string{"East", "", "12.1", "150", "9007199254740993"}, types)
 	if other == want {
 		t.Errorf("distinct tag sets share the key %q", want)
 	}
